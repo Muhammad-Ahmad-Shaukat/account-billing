@@ -232,17 +232,8 @@ export async function upsertInvoiceRevision(shop, payload) {
       [shop, invoiceNumber, revision, documentType],
     );
 
-    // Legacy pushes (no document_type) keep today's update-in-place behaviour;
-    // typed pushes reject a duplicate revision with 409 (SOW 5.3).
-    const typedPush =
-      payload.document_type !== undefined &&
-      payload.document_type !== null &&
-      payload.document_type !== "";
-    if (existing.rowCount && typedPush) {
-      throw Object.assign(new Error("Document revision already exists"), {
-        status: 409,
-      });
-    }
+    // Re-sending an existing revision (typed or legacy) updates it in place,
+    // or returns unchanged when the payload is identical.
     if (existing.rowCount) {
       const row = existing.rows[0];
       const invoiceId = row.id;
