@@ -213,6 +213,7 @@ export async function upsertInvoiceRevision(shop, payload) {
   const lines = Array.isArray(payload.lines) ? payload.lines : [];
   const taxLines = Array.isArray(payload.tax_lines) ? payload.tax_lines : [];
   const incomingSnapshot = buildComparableSnapshot(payload);
+  const docLabel = documentType === "credit_note" ? "Credit note" : "Invoice";
 
   const client = await pool.connect();
   try {
@@ -295,7 +296,7 @@ export async function upsertInvoiceRevision(shop, payload) {
           revision,
           downloadable: row.downloadable,
           missing_required_totals: missing,
-          message: "Invoice unchanged; existing record kept as-is",
+          message: `${docLabel} unchanged; existing record kept as-is`,
         };
       }
 
@@ -366,7 +367,7 @@ export async function upsertInvoiceRevision(shop, payload) {
         revision,
         downloadable,
         missing_required_totals: missing,
-        message: "Invoice updated with changed values",
+        message: `${docLabel} updated with changed values`,
       };
     }
 
@@ -432,6 +433,7 @@ export async function upsertInvoiceRevision(shop, payload) {
       revision,
       downloadable,
       missing_required_totals: missing,
+      message: `${docLabel} created`,
     };
   } catch (e) {
     await client.query("ROLLBACK");
