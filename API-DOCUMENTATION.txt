@@ -236,6 +236,8 @@ D) Same invoice_number + same revision, WITH changes
        "message": "Invoice updated with changed values"
      }
    }
+   For credit notes (document_type "credit_note"), messages C and D read
+   "Credit note unchanged; ..." and "Credit note updated with changed values".
 
 E) Same invoice_number with a HIGHER revision (e.g. revision 2)
    Allowed. Creates a new revision. Customer sees the highest revision.
