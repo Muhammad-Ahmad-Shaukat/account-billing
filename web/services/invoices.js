@@ -588,6 +588,8 @@ export async function listLatestInvoices(shop, customerId, options = {}) {
       `(i.invoice_number ILIKE $${params.length}
         OR i.order_no ILIKE $${params.length}
         OR i.po_number ILIKE $${params.length}
+        OR i.sold_to->>'name' ILIKE $${params.length}
+        OR i.ship_to->>'name' ILIKE $${params.length}
         OR ${
           credit ? "i.related_invoice_number" : "i.shopify_order_id"
         } ILIKE $${params.length})`,
