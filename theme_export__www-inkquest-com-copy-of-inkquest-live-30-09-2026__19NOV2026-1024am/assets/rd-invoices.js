@@ -40,6 +40,16 @@
     sectionEl && sectionEl.querySelector(".rd-invoice-table-card");
   const theadRow =
     sectionEl && sectionEl.querySelector("table.rd-invoice-table thead tr");
+  // Ship To column: add the header after "PO Number" if the section markup
+  // does not already have it, so this file works with older liquid too.
+  if (theadRow && !theadRow.querySelector('[data-col="ship-to"]')) {
+    const ths = theadRow.querySelectorAll("th");
+    const shipTh = document.createElement("th");
+    shipTh.setAttribute("data-col", "ship-to");
+    shipTh.textContent = isFrench ? "Expédier à" : "Ship To";
+    if (ths[3]) ths[3].insertAdjacentElement("afterend", shipTh);
+    else theadRow.appendChild(shipTh);
+  }
   const invoiceTheadHtml = theadRow ? theadRow.innerHTML : "";
   const invoiceSearchPlaceholder = searchInput ? searchInput.placeholder : "";
   const invoiceBalanceOptions = balanceSelect ? balanceSelect.innerHTML : "";
@@ -93,10 +103,9 @@
   let currentInvoice = null;
   let filterTimer = null;
 
-  // PDF line capacity (header repeats each page; totals only on last).
-  // No empty filler rows — real lines only; CSS pins "continued" to page bottom.
-  const FULL_PAGE_LINES = 16;
-  const LAST_PAGE_LINES = 11;
+  // PDF pagination is measured, not counted: the print fitter (fitInvoicePdf)
+  // starts with every line on one page and only splits when the rendered page
+  // is taller than a letter sheet. Header repeats each page; totals on last.
 
   function getFilters() {
     return {
@@ -253,59 +262,71 @@
   }
 
   /**
-   * Split lines for PDF so non-last pages are full (FULL_PAGE_LINES)
-   * and the last page leaves room for the totals footer (LAST_PAGE_LINES).
+   * Starting layout for the PDF: every line on one page. fitInvoicePdf then
+   * measures the rendered page and splits only if it really overflows.
    */
   function chunkLinesForPdf(lines) {
-    if (!lines.length) return [[]];
-    if (lines.length <= LAST_PAGE_LINES) return [lines.slice()];
-
-    const chunks = [];
-    let remaining = lines.slice();
-
-    while (remaining.length > LAST_PAGE_LINES) {
-      // Keep enough for a last page with footer
-      const take = Math.min(
-        FULL_PAGE_LINES,
-        remaining.length - LAST_PAGE_LINES,
-      );
-      if (take <= 0) break;
-      chunks.push(remaining.slice(0, take));
-      remaining = remaining.slice(take);
-    }
-    chunks.push(remaining);
-    return chunks;
+    return [lines.slice()];
   }
+
+  // Line-item table: fixed column widths (colgroup) so each header sits over
+  // its own column, numbers right-aligned, text left-aligned, long item numbers
+  // / descriptions wrap inside their cell, and a bordered header row in the
+  // same boxed style as the order-info grid. Injected with the invoice markup
+  // so the View modal and the PDF share it. print-color-adjust keeps fills
+  // (header tint, tax box, amount-due bar) when "Background graphics" is off.
+  const LINE_ITEMS_CSS =
+    ".iq-invoice,.iq-invoice *{-webkit-print-color-adjust:exact;print-color-adjust:exact;}" +
+    ".iq-invoice table.iq-items.iq-lines{width:100%;table-layout:fixed;border-collapse:collapse;border:1px solid #d9e0de;}" +
+    ".iq-invoice table.iq-lines th,.iq-invoice table.iq-lines td{padding:5px 7px;text-align:left;overflow-wrap:anywhere;word-break:normal;}" +
+    ".iq-invoice table.iq-lines thead th{background:#eef3f2;color:#074a53;font-size:10px;font-weight:700;letter-spacing:.3px;line-height:1.25;" +
+    "vertical-align:bottom;border:1px solid #d9e0de;border-top:2px solid #074a53;border-bottom:2px solid #074a53;}" +
+    ".iq-invoice table.iq-lines tbody td{vertical-align:top;font-size:11px;line-height:1.3;border:0;border-bottom:1px solid #e6ebea;border-left:1px solid #eef1f0;}" +
+    ".iq-invoice table.iq-lines tbody td:first-child{border-left:0;}" +
+    ".iq-invoice table.iq-lines .n{text-align:right;font-variant-numeric:tabular-nums;}" +
+    ".iq-invoice table.iq-lines .m{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;}" +
+    ".iq-invoice table.iq-lines .tx{text-align:left;}" +
+    ".iq-invoice table.iq-lines tr{page-break-inside:avoid;break-inside:avoid;}";
+
+  // Column widths (sum 100%): Qty Ord, Qty Shp, B/O, Item, Description, Unit Price, UOM, Extended.
+  const LINE_ITEMS_COLGROUP =
+    "<colgroup>" +
+    [7, 7, 5.5, 16, 32, 12, 7, 13.5]
+      .map(function (w) {
+        return '<col style="width:' + w + '%">';
+      })
+      .join("") +
+    "</colgroup>";
 
   function renderLineRows(pageLines, currency) {
     return pageLines
       .map(function (line) {
         return (
           "<tr>" +
-          '<td class="c">' +
+          '<td class="n">' +
           qty(line.qty_ordered) +
           "</td>" +
-          '<td class="c">' +
+          '<td class="n">' +
           qty(line.qty_shipped) +
           "</td>" +
-          '<td class="c">' +
+          '<td class="n">' +
           qty(line.qty_backorder) +
           "</td>" +
-          "<td>" +
+          '<td class="tx">' +
           escapeHtml(line.item_number || "") +
           "</td>" +
-          "<td>" +
+          '<td class="tx">' +
           escapeHtml(line.description || "").replace(/\n/g, "<br>") +
           "</td>" +
-          '<td class="r">' +
+          '<td class="m">' +
           (line.unit_price == null || line.unit_price === ""
             ? ""
             : money(line.unit_price, currency)) +
           "</td>" +
-          '<td class="c">' +
+          '<td class="tx">' +
           escapeHtml(line.uom || "") +
           "</td>" +
-          '<td class="r">' +
+          '<td class="m">' +
           money(line.extended_price, currency) +
           "</td>" +
           "</tr>"
@@ -317,7 +338,7 @@
   function buildPageHeader(invoice, company, logo, pageNo, pageCount, options) {
     options = options || {};
     const compact = !!options.compact;
-    const pageLabel = pageNo + (pageCount > 1 ? " of " + pageCount : "");
+    const pageLabel = pageNo + (pageCount > 1 ? t(" of ", " de ") + pageCount : "");
     const gstNo = company.tax_registration_no || "";
 
     const brandBlock =
@@ -327,34 +348,34 @@
       (logo || "") +
       '<div class="iq-brand">' +
       escapeHtml(company.company_name || "INK QUEST") +
-      "<small>(DIV. OF 605494 ALBERTA LTD)</small></div>" +
+      "<small>" + t("(DIV. OF 605494 ALBERTA LTD)", "(DIV. DE 605494 ALBERTA LTD)") + "</small></div>" +
       '<div class="iq-co">' +
       escapeHtml(company.street_address1 || "") +
       (company.street_address2
         ? ", " + escapeHtml(company.street_address2)
         : "") +
       "<br>" +
-      "Phone: " +
+      t("Phone: ", "Tél. : ") +
       escapeHtml(company.telephone || "") +
-      " &nbsp;&nbsp; Fax: " +
+      t(" &nbsp;&nbsp; Fax: ", " &nbsp;&nbsp; Téléc. : ") +
       escapeHtml(company.fax || "") +
-      (gstNo && !compact ? "<br>GST/HST No.: " + escapeHtml(gstNo) : "") +
+      (gstNo && !compact ? "<br>" + t("GST/HST No.: ", "Nº de TPS/TVH : ") + escapeHtml(gstNo) : "") +
       "</div>" +
       "</div>" +
       '<div class="iq-invtitle">' +
       (compact && pageNo > 1
-        ? '<div class="iq-contfrom">Continued from page ' +
+        ? '<div class="iq-contfrom">' + t("Continued from page ", "Suite de la page ") +
           (pageNo - 1) +
           "</div>"
         : "") +
       '<div class="t">' +
-      (isCreditDoc(invoice) ? "CREDIT NOTE" : "INVOICE") +
+      (isCreditDoc(invoice) ? t("CREDIT NOTE", "NOTE DE CRÉDIT") : t("INVOICE", "FACTURE")) +
       "</div>" +
       "<h1>" +
       escapeHtml(invoice.invoice_number || "") +
       "</h1>" +
       (isCreditDoc(invoice) && invoice.related_invoice_number
-        ? '<div class="iq-contfrom">Related invoice: ' +
+        ? '<div class="iq-contfrom">' + t("Related invoice: ", "Facture associée : ") +
           escapeHtml(invoice.related_invoice_number) +
           "</div>"
         : "") +
@@ -367,7 +388,7 @@
           "<div><span>PAGE</span><b>" +
           escapeHtml(pageLabel) +
           "</b></div>" +
-          "<div><span>TERMS</span><b>" +
+          "<div><span>" + t("TERMS", "CONDITIONS") + "</span><b>" +
           escapeHtml(invoice.terms || "") +
           "</b></div>" +
           "</div>") +
@@ -378,16 +399,16 @@
       return (
         brandBlock +
         '<div class="iq-meta1">' +
-        "<div><b>CUSTOMER:</b> " +
+        "<div><b>" + t("CUSTOMER:", "CLIENT :") + "</b> " +
         escapeHtml((invoice.sold_to && invoice.sold_to.name) || "") +
         "</div>" +
-        "<div><b>ORDER NO.:</b> " +
+        "<div><b>" + t("ORDER NO.:", "Nº DE COMMANDE :") + "</b> " +
         escapeHtml(invoice.order_no || "") +
         "</div>" +
-        "<div><b>DATE:</b> " +
+        "<div><b>" + t("DATE:", "DATE :") + "</b> " +
         formatDate(invoice.invoice_date) +
         "</div>" +
-        "<div><b>PAGE:</b> " +
+        "<div><b>" + t("PAGE:", "PAGE :") + "</b> " +
         escapeHtml(pageLabel) +
         "</div>" +
         "</div>"
@@ -397,40 +418,58 @@
     return (
       brandBlock +
       '<div class="iq-addr">' +
-      '<div><div class="iq-lbl">SOLD TO</div><p>' +
+      '<div><div class="iq-lbl">' + t("SOLD TO", "VENDU À") + "</div><p>" +
       addressLines(invoice.sold_to) +
       "</p></div>" +
-      '<div><div class="iq-lbl">SHIP TO</div><p>' +
+      '<div><div class="iq-lbl">' + t("SHIP TO", "EXPÉDIÉ À") + "</div><p>" +
       addressLines(invoice.ship_to) +
       "</p></div>" +
       "</div>" +
       '<div class="iq-meta">' +
-      "<div><span>CUSTOMER NO.</span>" +
+      "<div><span>" + t("CUSTOMER NO.", "Nº DE CLIENT") + "</span>" +
       escapeHtml(invoice.customer_no || "") +
       "</div>" +
-      "<div><span>ORDER DATE</span>" +
+      "<div><span>" + t("ORDER DATE", "DATE DE COMMANDE") + "</span>" +
       formatDate(invoice.order_date) +
       "</div>" +
-      "<div><span>ORDER NO.</span>" +
+      "<div><span>" + t("ORDER NO.", "Nº DE COMMANDE") + "</span>" +
       escapeHtml(invoice.order_no || "") +
       "</div>" +
-      "<div><span>SALESPERSON</span>" +
+      "<div><span>" + t("SALESPERSON", "VENDEUR") + "</span>" +
       escapeHtml(invoice.salesperson || "") +
       "</div>" +
-      "<div><span>PO NUMBER</span>" +
+      "<div><span>" + t("PO NUMBER", "BON DE COMMANDE") + "</span>" +
       escapeHtml(invoice.po_number || "") +
       "</div>" +
-      "<div><span>SHIP VIA</span>" +
+      "<div><span>" + t("SHIP VIA", "EXPÉDIÉ PAR") + "</span>" +
       escapeHtml(invoice.ship_via || "") +
       "</div>" +
-      "<div><span>TERMS</span>" +
+      "<div><span>" + t("TERMS", "CONDITIONS") + "</span>" +
       escapeHtml(invoice.terms || "") +
       "</div>" +
-      "<div><span>GST/HST NO.</span>" +
+      "<div><span>" + t("GST/HST NO.", "Nº DE TPS/TVH") + "</span>" +
       escapeHtml(gstNo) +
       "</div>" +
       "</div>"
     );
+  }
+
+  // Legal clauses: French invoices use the French wording unless the payload
+  // supplies its own custom clause text.
+  const FRENCH_CLAUSES = {
+    returns_clause: "Aucun retour sans notre autorisation écrite (RMA).",
+    overdue_clause:
+      "Des frais de 2 % par mois (24 % par année) seront facturés sur les comptes en souffrance.",
+    claims_clause:
+      "Toute réclamation doit être faite dans les 5 jours suivant la réception des marchandises.",
+    surcharge_clause:
+      "Des frais de 3 % peuvent s'appliquer à tout paiement par carte de crédit.",
+  };
+  function clause(company, key) {
+    const value = company[key];
+    if (isFrench && (!value || value === DEFAULT_COMPANY[key]))
+      return FRENCH_CLAUSES[key];
+    return value;
   }
 
   /** GST / legal / tax / totals — last page only (and single-page View). */
@@ -438,54 +477,54 @@
     return (
       '<div class="iq-bottom">' +
       '<div class="iq-left">' +
-      '<div class="iq-gst">GST/HST No.: ' +
+      '<div class="iq-gst">' + t("GST/HST No.: ", "Nº de TPS/TVH : ") +
       escapeHtml(company.tax_registration_no || "") +
       "</div>" +
       "<p>" +
-      escapeHtml(company.returns_clause) +
+      escapeHtml(clause(company, "returns_clause")) +
       "</p>" +
       "<p>" +
-      escapeHtml(company.overdue_clause) +
+      escapeHtml(clause(company, "overdue_clause")) +
       "</p>" +
       "<p>" +
-      escapeHtml(company.claims_clause) +
+      escapeHtml(clause(company, "claims_clause")) +
       "</p>" +
       "<p>" +
-      escapeHtml(company.surcharge_clause) +
+      escapeHtml(clause(company, "surcharge_clause")) +
       "</p>" +
       '<div class="iq-pm">' +
-      "<h3>PAYMENT METHODS</h3>" +
-      "<h4>Wire/EFT</h4>" +
-      "<p>Institution Number: 003</p>" +
-      "<p>Transit: 07378</p>" +
-      "<p>Account number: 1027812</p>" +
+      t("<h3>PAYMENT METHODS</h3>", "<h3>MODES DE PAIEMENT</h3>") +
+      t("<h4>Wire/EFT</h4>", "<h4>Virement/TÉF</h4>") +
+      t("<p>Institution Number: 003</p>", "<p>Numéro d'institution : 003</p>") +
+      t("<p>Transit: 07378</p>", "<p>Transit : 07378</p>") +
+      t("<p>Account number: 1027812</p>", "<p>Numéro de compte : 1027812</p>") +
       '<div class="iq-pm-sub">' +
-      "<h4>Bill Payment</h4>" +
+      t("<h4>Bill Payment</h4>", "<h4>Paiement de facture</h4>") +
       "<p>Ink Quest</p>" +
       "</div>" +
       "</div>" +
       "</div>" +
       '<div class="iq-right">' +
       '<div class="iq-taxbox">' +
-      "<h3>TAX SUMMARY</h3>" +
+      t("<h3>TAX SUMMARY</h3>", "<h3>SOMMAIRE DES TAXES</h3>") +
       taxRows +
       "</div>" +
-      '<div class="iq-trow"><span>Subtotal</span><span>' +
+      '<div class="iq-trow"><span>' + t("Subtotal", "Sous-total") + "</span><span>" +
       money(invoice.subtotal, currency) +
       "</span></div>" +
-      '<div class="iq-trow"><span>Total sales tax</span><span>' +
+      '<div class="iq-trow"><span>' + t("Total sales tax", "Total des taxes de vente") + "</span><span>" +
       money(invoice.total_tax, currency) +
       "</span></div>" +
-      '<div class="iq-trow"><span>Total amount</span><span>' +
+      '<div class="iq-trow"><span>' + t("Total amount", "Montant total") + "</span><span>" +
       money(invoice.total_amount, currency) +
       "</span></div>" +
       '<div class="iq-trow"><span>' +
-      (isCreditDoc(invoice) ? "Credit applied" : "Less payment") +
+      (isCreditDoc(invoice) ? t("Credit applied", "Crédit appliqué") : t("Less payment", "Moins paiement")) +
       "</span><span>" +
       money(invoice.less_payment, currency) +
       "</span></div>" +
       '<div class="iq-due"><span>' +
-      (isCreditDoc(invoice) ? "Remaining credit" : "Amount due") +
+      (isCreditDoc(invoice) ? t("Remaining credit", "Crédit restant") : t("Amount due", "Montant dû")) +
       "</span><span>" +
       money(invoice.amount_due, currency) +
       "</span></div>" +
@@ -497,15 +536,21 @@
   function buildItemsTable(pageLines, currency, rangeLabel) {
     return (
       '<div class="iq-itemsbar">' +
-      "<h3>LINE ITEMS" +
+      "<h3>" + t("LINE ITEMS", "ARTICLES") +
       (rangeLabel ? ": " + escapeHtml(rangeLabel) : "") +
       "</h3>" +
       "</div>" +
-      '<table class="iq-items">' +
+      '<table class="iq-items iq-lines">' +
+      LINE_ITEMS_COLGROUP +
       "<thead><tr>" +
-      '<th class="c">Qty Ord.</th><th class="c">Qty Shp.</th><th class="c">B/O</th>' +
-      "<th>Item Number</th><th>Description</th>" +
-      '<th class="r">Unit Price</th><th class="c">UOM</th><th class="r">Extended Price</th>' +
+      t(
+        '<th class="n">Qty Ord.</th><th class="n">Qty Shp.</th><th class="n">B/O</th>' +
+          '<th class="tx">Item Number</th><th class="tx">Description</th>' +
+          '<th class="n">Unit Price</th><th class="tx">UOM</th><th class="n">Extended Price</th>',
+        '<th class="n">Qté comm.</th><th class="n">Qté exp.</th><th class="n">En att.</th>' +
+          '<th class="tx">Nº d\'article</th><th class="tx">Description</th>' +
+          '<th class="n">Prix unitaire</th><th class="tx">Unité</th><th class="n">Prix étendu</th>',
+      ) +
       "</tr></thead><tbody>" +
       renderLineRows(pageLines, currency) +
       "</tbody>" +
@@ -514,7 +559,7 @@
   }
 
   function buildPageFoot(invoice, company, pageNo, pageCount) {
-    const pageLabel = pageNo + (pageCount > 1 ? " of " + pageCount : "");
+    const pageLabel = pageNo + (pageCount > 1 ? t(" of ", " de ") + pageCount : "");
     return (
       '<div class="iq-foot">' +
       "<span>" +
@@ -526,7 +571,7 @@
         : "") +
       "</span>" +
       "<span>" +
-      (isCreditDoc(invoice) ? "Credit note " : "Invoice ") +
+      (isCreditDoc(invoice) ? t("Credit note ", "Note de crédit ") : t("Invoice ", "Facture ")) +
       escapeHtml(invoice.invoice_number || "") +
       " &nbsp;&bull;&nbsp; Page " +
       escapeHtml(pageLabel) +
@@ -542,7 +587,6 @@
    *  PDF (forPdf true): paginate lines, repeat header each page, footer only on last page.
    */
   function buildInvoiceHtml(invoice, options) {
-    if (isFrench) return buildFrenchInvoiceHtml(invoice, options);
     options = options || {};
     const forPdf = !!options.forPdf;
     const lines = Array.isArray(invoice.lines) ? invoice.lines : [];
@@ -569,14 +613,16 @@
           );
         })
         .join("") +
-      '<div class="iq-trow"><span>Tax Exempt Code</span><span>' +
+      '<div class="iq-trow"><span>' + t("Tax Exempt Code", "Code d'exemption de taxe") + "</span><span>" +
       escapeHtml(invoice.tax_exempt_code || "") +
       "</span></div>";
 
     // On-screen View: single document, no repeated headers
     if (!forPdf) {
       return (
-        '<div class="iq-invoice">' +
+        "<style>" +
+        LINE_ITEMS_CSS +
+        '</style><div class="iq-invoice">' +
         '<section class="iq-page iq-page-last">' +
         buildPageHeader(invoice, company, logo, 1, 1) +
         buildItemsTable(
@@ -597,7 +643,9 @@
     let lineStart = 1;
 
     return (
-      '<div class="iq-invoice">' +
+      "<style>" +
+      LINE_ITEMS_CSS +
+      '</style><div class="iq-invoice">' +
       chunks
         .map(function (pageLines, idx) {
           const pageNo = idx + 1;
@@ -617,242 +665,11 @@
             buildItemsTable(pageLines, currency, rangeLabel) +
             (isLast
               ? buildTotalsFooter(company, invoice, taxRows, currency)
-              : '<div class="iq-cont">Continued on next page…</div>') +
+              : '<div class="iq-cont">' + t("Continued on next page…", "Suite à la page suivante…") + "</div>") +
             buildPageFoot(invoice, company, pageNo, pageCount) +
             "</section>"
           );
         })
-        .join("") +
-      "</div>"
-    );
-  }
-
-  const FRENCH_INVOICE_CSS =
-    "\n  .iq-invoice { font-family: 'Poppins', 'Helvetica Neue', Arial, sans-serif; color: #1c2b33; max-width: 8.5in; margin: 0 auto; }\n  .iq-invoice * { box-sizing: border-box; }\n  .iq-page { width: 8.5in; min-height: 11in; padding: 0.35in 0.55in 0.3in; position: relative; background: #fff; }\n  /* Header band (dark teal) */\n  .iq-band { background: #00404c; color: #fff; display: flex; justify-content: space-between;\n             align-items: flex-start; padding: 12px 24px; }\n  .iq-band .iq-brand { font-size: 20px; font-weight: 700; letter-spacing: 5px; }\n  .iq-band .iq-brand small { display: block; font-size: 10px; font-weight: 400; letter-spacing: 0.5px; margin-top: 6px; }\n  .iq-band .iq-co { font-size: 10px; line-height: 1.6; margin-top: 6px; }\n  .iq-band .iq-invtitle { text-align: right; }\n  .iq-band .iq-invtitle h1 { font-size: 26px; font-weight: 700; margin: 0 0 8px; letter-spacing: 1px; }\n  .iq-band .iq-invtitle p { font-size: 11px; margin: 0; line-height: 1.6; }\n  /* Slim continued band (later pages) */\n  .iq-band-slim { background: #00404c; color: #fff; display: flex; justify-content: space-between;\n                  align-items: center; padding: 12px 24px; }\n  .iq-band-slim .iq-brand { font-size: 15px; font-weight: 700; letter-spacing: 4px; }\n  .iq-band-slim p { font-size: 12px; margin: 0; }\n  /* Addresses */\n  .iq-addr { display: flex; gap: 20px; margin-top: 12px; }\n  .iq-addr > div { flex: 1; border: 1px solid #d9e0de; padding: 10px 16px; }\n  .iq-lbl { font-size: 11px; font-weight: 700; letter-spacing: 0.5px; color: #00404c; margin-bottom: 5px; }\n  .iq-addr p { font-size: 11.5px; line-height: 1.55; margin: 0; }\n  .iq-addr p b { font-weight: 700; }\n  /* Order meta strip */\n  .iq-meta { display: flex; margin-top: 12px; border: 1px solid #d9e0de; }\n  .iq-meta div { flex: 1; padding: 6px 8px; font-size: 11px; }\n  .iq-meta span { display: block; font-size: 8.5px; font-weight: 600; letter-spacing: 0.2px; color: #5b6b72; margin-bottom: 4px; }\n  /* Sample-data badge */\n  .iq-badge { font-size: 10px; font-weight: 700; color: #8a6d00; margin: 10px 0 6px; letter-spacing: 0.3px; }\n  /* Line items table */\n  .iq-items { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 11px; }\n  .iq-items th { background: #00404c; color: #fff; font-size: 10.5px; font-weight: 700;\n                 padding: 6px 6px; text-align: left; vertical-align: middle; }\n  .iq-items td { padding: 2px 4px; border-bottom: 1px solid #e6ebea; border-left: 1px solid #eef1f0;\n                 vertical-align: top; font-size: 10.5px; line-height: 1.25; overflow-wrap: break-word; }\n  .iq-items td:first-child { border-left: none; }\n  .iq-items .c { text-align: center; } .iq-items .r { text-align: right; }\n  .iq-cont { text-align: center; font-size: 12.5px; font-weight: 700; color: #00404c; padding-top: 10px; }\n  /* Bottom two-column section */\n  .iq-bottom { display: flex; gap: 22px; margin-top: 16px; }\n  .iq-left { flex: 1.15; font-size: 12px; }\n  .iq-gst { font-size: 12.5px; font-weight: 700; color: #00404c; margin-bottom: 8px; }\n  .iq-left p { margin: 0 0 5px; line-height: 1.5; }\n  .iq-pm { border-top: 1px solid #d9e0de; margin-top: 16px; padding-top: 12px; }\n  .iq-pm h3 { font-size: 11px; font-weight: 700; color: #00404c; letter-spacing: 0.5px; margin: 0 0 8px; }\n  .iq-pm h4 { font-size: 11px; font-weight: 700; margin: 8px 0 4px; }\n  .iq-pm-sub { border-top: 1px dashed #d9e0de; margin-top: 10px; padding-top: 10px; }\n  .iq-right { flex: 1; }\n  .iq-taxbox { background: #f2f5f4; padding: 12px 16px 16px; margin-bottom: 14px; }\n  .iq-taxbox h3 { font-size: 11px; font-weight: 700; letter-spacing: 0.5px; color: #00404c; margin: 0 0 8px; }\n  .iq-trow { display: flex; justify-content: space-between; font-size: 12px; padding: 5px 0; }\n  .iq-due { background: #2ea05f; color: #fff; display: flex;\n            justify-content: space-between; align-items: center;\n            padding: 12px 16px; margin-top: 10px; font-size: 15px; font-weight: 700; }\n  .iq-foot { text-align: center; font-size: 11px; color: #5b6b72;\n             border-top: 1px solid #d9e0de; padding-top: 10px; margin-top: 16px; }\n  @media print {\n    @page { size: letter; margin: 0; }\n    .iq-page { page-break-after: always; }\n    .iq-page:last-child { page-break-after: auto; }\n  }\n.iq-fr-logo{display:block;width:160px;max-width:100%;height:auto;max-height:64px;object-fit:contain;background:#fff;padding:6px;}.iq-band-slim .iq-fr-logo{width:120px;max-height:44px;}";
-  function buildFrenchInvoiceHtml(data, options) {
-    const credit = isCreditDoc(data);
-    const company = resolveCompany(data);
-    const logo = company.logo_url
-      ? '<img class="iq-fr-logo" src="' +
-        escapeHtml(company.logo_url) +
-        '" alt="' +
-        escapeHtml(company.company_name) +
-        '">'
-      : escapeHtml(company.company_name);
-    const amount = (value) =>
-      value == null || value === ""
-        ? ""
-        : Number.isFinite(Number(value))
-        ? new Intl.NumberFormat("fr-CA", {
-            minimumFractionDigits: 2,
-            maximumFractionDigits: 2,
-          }).format(Number(value))
-        : escapeHtml(value);
-    const invoice = Object.assign({}, data, {
-      number: data.invoice_number,
-      date: formatDate(data.invoice_date),
-      order_date: formatDate(data.order_date),
-    });
-    invoice.sold_to = Object.assign({}, data.sold_to, {
-      addr1: data.sold_to && data.sold_to.address1,
-    });
-    invoice.ship_to = Object.assign({}, data.ship_to, {
-      addr1: data.ship_to && data.ship_to.address1,
-    });
-    const lines = (data.lines || []).map((line) =>
-      Object.assign({}, line, {
-        qty_ord: line.qty_ordered,
-        qty_shp: line.qty_shipped,
-        bo: line.qty_backorder,
-      }),
-    );
-    const pages =
-      options && options.forPdf
-        ? options.chunks || chunkLinesForPdf(lines)
-        : [lines];
-    return (
-      "<style>" +
-      FRENCH_INVOICE_CSS +
-      '</style><div class="iq-invoice">' +
-      pages
-        .map(
-          (pageLines, index) => `  <section class="iq-page">
-    ${
-      index === 0
-        ? `
-    <div class="iq-band">
-      <div>
-        <div class="iq-brand">${logo}<small>(DIV. DE 605494 ALBERTA LTD)</small></div>
-        <div class="iq-co">14617 - 134 Ave NW, Edmonton, AB T5L 4S9<br>
-          Tél. : (780) 454-4321 &nbsp;&bull;&nbsp; Téléc. : (780) 452-5405</div>
-      </div>
-      <div class="iq-invtitle">
-        <h1>${credit ? "NOTE DE CRÉDIT" : "FACTURE"}</h1>
-        <p>${
-          credit ? "Numéro de note de crédit" : "Numéro de facture"
-        } : ${escapeHtml(invoice.number)}<br>
-          ${
-            credit && data.related_invoice_number
-              ? "Facture associée : " +
-                escapeHtml(data.related_invoice_number) +
-                "<br>"
-              : ""
-          }
-          Date : ${escapeHtml(
-            invoice.date,
-          )} &nbsp;&bull;&nbsp; Page ${escapeHtml(index + 1)} de ${escapeHtml(
-            pages.length,
-          )}</p>
-      </div>
-    </div>
-
-    <div class="iq-addr">
-      <div>
-        <div class="iq-lbl">VENDU À</div>
-        <p><b>${escapeHtml(invoice.sold_to.name)}</b><br>
-          ${escapeHtml(invoice.sold_to.addr1)}<br>
-          ${escapeHtml(invoice.sold_to.city)}, ${escapeHtml(
-            invoice.sold_to.province,
-          )} ${escapeHtml(invoice.sold_to.postal)}<br>
-          ${escapeHtml(invoice.sold_to.country)}</p>
-      </div>
-      <div>
-        <div class="iq-lbl">EXPÉDIÉ À</div>
-        <p><b>${escapeHtml(invoice.ship_to.name)}</b><br>
-          ${escapeHtml(invoice.ship_to.addr1)}<br>
-          ${escapeHtml(invoice.ship_to.city)}, ${escapeHtml(
-            invoice.ship_to.province,
-          )} ${escapeHtml(invoice.ship_to.postal)}<br>
-          ${escapeHtml(invoice.ship_to.country)}</p>
-      </div>
-    </div>
-
-    <div class="iq-meta">
-      <div style="flex:1.1"><span>Nº DE CLIENT</span>${escapeHtml(
-        invoice.customer_no,
-      )}</div>
-      <div style="flex:1.3"><span>DATE DE COMMANDE</span>${escapeHtml(
-        invoice.order_date,
-      )}</div>
-      <div style="flex:1.2"><span>Nº DE COMMANDE</span>${escapeHtml(
-        invoice.order_no,
-      )}</div>
-      <div><span>VENDEUR</span>${escapeHtml(invoice.salesperson)}</div>
-      <div style="flex:1.3"><span>BON DE COMMANDE</span>${escapeHtml(
-        invoice.po_number,
-      )}</div>
-      <div><span>EXPÉDIÉ PAR</span>${escapeHtml(invoice.ship_via)}</div>
-      <div><span>CONDITIONS</span>${escapeHtml(invoice.terms)}</div>
-    </div>
-    `
-        : `
-    <div class="iq-band-slim">
-      <div class="iq-brand">${logo}</div>
-      <p>${credit ? "Note de crédit" : "Facture"} ${escapeHtml(
-            invoice.number,
-          )} &mdash; Suite &nbsp;&bull;&nbsp; ${escapeHtml(
-            invoice.date,
-          )} &nbsp;&bull;&nbsp; Page ${escapeHtml(index + 1)} de ${escapeHtml(
-            pages.length,
-          )}</p>
-    </div>
-    `
-    }
-
-    <table class="iq-items">
-      <colgroup><col style="width:6.2%"><col style="width:6.2%"><col style="width:4.9%"><col style="width:13.3%"><col style="width:43.3%"><col style="width:9.8%"><col style="width:6.2%"><col style="width:10.1%"></colgroup>
-
-<tr>
-  <th class="c">Qté<br>comm.</th><th class="c">Qté<br>exp.</th><th class="c">En<br>att.</th>
-  <th>Nº d'article</th><th>Description</th>
-  <th class="r">Prix<br>unitaire</th><th class="c">Unité</th><th class="r">Prix<br>étendu</th>
-</tr>
-
-      ${pageLines
-        .map(
-          (line) => `
-      <tr>
-        <td class="c">${escapeHtml(line.qty_ord)}</td>
-        <td class="c">${escapeHtml(line.qty_shp)}</td>
-        <td class="c">${escapeHtml(line.bo)}</td>
-        <td>${escapeHtml(line.item_number)}</td>
-        <td>${escapeHtml(line.description)}</td>
-        <td class="r">${amount(line.unit_price)}</td>
-        <td class="c">${escapeHtml(line.uom)}</td>
-        <td class="r">${amount(line.extended_price)}</td>
-      </tr>
-      `,
-        )
-        .join("")}
-    </table>
-
-    ${
-      index === pages.length - 1
-        ? `
-
-<div class="iq-bottom">
-  <div class="iq-left">
-    <div class="iq-gst">Nº de TPS/TVH : 139587877</div>
-    <p>Aucun retour sans notre autorisation écrite (RMA).</p>
-    <p>Des frais de 2 % par mois (24 % par année) seront facturés sur les comptes en souffrance.</p>
-    <p>Toute réclamation doit être faite dans les 5 jours suivant la réception des marchandises.</p>
-    <p>Des frais de 3 % peuvent s'appliquer à tout paiement par carte de crédit.</p>
-    <div class="iq-pm">
-      <h3>MODES DE PAIEMENT</h3>
-      <h4>Virement/TÉF</h4>
-      <p>Numéro d'institution : 003</p>
-      <p>Transit : 07378</p>
-      <p>Numéro de compte : 1027812</p>
-      <div class="iq-pm-sub">
-        <h4>Paiement de facture</h4>
-        <p>Ink Quest</p>
-      </div>
-    </div>
-  </div>
-  <div class="iq-right">
-    <div class="iq-taxbox">
-      <h3>SOMMAIRE DES TAXES</h3>
-      ${(data.tax_lines || [])
-        .map(
-          (tax) =>
-            '<div class="iq-trow"><span>' +
-            escapeHtml(tax.code) +
-            "</span><span>" +
-            amount(tax.amount) +
-            "</span></div>",
-        )
-        .join("")}
-      <div class="iq-trow"><span>Code d'exemption de taxe</span><span>${escapeHtml(
-        invoice.tax_exempt_code,
-      )}</span></div>
-    </div>
-    <div class="iq-trow"><span>Sous-total</span><span>${amount(
-      invoice.subtotal,
-    )}</span></div>
-    <div class="iq-trow"><span>Total des taxes de vente</span><span>${amount(
-      invoice.total_tax,
-    )}</span></div>
-    <div class="iq-trow"><span>Montant total</span><span>${amount(
-      invoice.total_amount,
-    )}</span></div>
-    <div class="iq-trow"><span>${
-      credit ? "Crédit appliqué" : "Moins paiement"
-    }</span><span>${amount(invoice.less_payment)}</span></div>
-    <div class="iq-due"><span>${
-      credit ? "Crédit restant" : "Montant dû"
-    }</span><span>${amount(invoice.amount_due)}</span></div>
-  </div>
-</div>
-
-    `
-        : `
-    <div class="iq-cont">Suite à la page suivante&hellip;</div>
-    `
-    }
-
-    <div class="iq-foot">INK QUEST &nbsp;&bull;&nbsp; 14617 &ndash; 134 Ave NW, Edmonton, AB T5L 4S9</div>
-  </section>`,
-        )
         .join("") +
       "</div>"
     );
@@ -904,7 +721,7 @@
 
   function renderEmpty() {
     tbody.innerHTML =
-      '<tr><td colspan="8"><div class="rd-invoice-empty">' +
+      '<tr><td colspan="9"><div class="rd-invoice-empty">' +
       "<h3>" +
       (isFrench ? "Aucune facture" : "No invoices") +
       "</h3>" +
@@ -981,6 +798,26 @@
     pdfBtn.style.pointerEvents = ok ? "" : "none";
   }
 
+  /** Ship To name, with city/province underneath to tell locations apart. */
+  function shipToCell(shipTo) {
+    if (!shipTo || typeof shipTo !== "object") return "";
+    const name = String(shipTo.name || "").trim();
+    const place = [shipTo.city, shipTo.province]
+      .map(function (v) {
+        return String(v || "").trim();
+      })
+      .filter(Boolean)
+      .join(", ");
+    return (
+      (name ? '<div class="rd-invoice-shipto-name">' + escapeHtml(name) + "</div>" : "") +
+      (place
+        ? '<div class="rd-invoice-shipto-place" style="font-size:12px;opacity:.7;">' +
+          escapeHtml(place) +
+          "</div>"
+        : "")
+    );
+  }
+
   function renderRows(invoices) {
     if (!invoices.length) {
       renderEmpty();
@@ -1021,6 +858,11 @@
           lbl("PO Number", "Bon de commande") +
           ">" +
           escapeHtml(inv.po_number || "") +
+          "</td>" +
+          '<td class="rd-invoice-shipto"' +
+          lbl("Ship To", "Expédier à") +
+          ">" +
+          shipToCell(inv.ship_to) +
           "</td>" +
           '<td class="rd-invoice-total"' +
           lbl("Total", "Total") +
@@ -1121,7 +963,7 @@
   }
 
   function colspan() {
-    return isCreditTab() ? 9 : 8;
+    return 9;
   }
 
   function renderCreditRows(docs) {
@@ -1354,8 +1196,8 @@
     if (searchInput) {
       searchInput.placeholder = credit
         ? t(
-            "Search credit note, invoice, order, PO...",
-            "Rechercher une note de crédit, facture, commande, BC...",
+            "Search credit note, invoice, order, PO, customer...",
+            "Rechercher une note de crédit, facture, commande, BC, client...",
           )
         : invoiceSearchPlaceholder;
     }
@@ -1533,7 +1375,7 @@
       "html,body{margin:0;padding:0;background:#fff;color:#1c2b33;font-family:Arial,Helvetica,sans-serif;}",
       ".iq-invoice{font-family:Arial,Helvetica,sans-serif;color:#1c2b33;max-width:8.5in;margin:0 auto;}",
       ".iq-invoice *{box-sizing:border-box;}",
-      ".iq-page{width:8.5in;min-height:11in;padding:0.4in 0.55in;position:relative;background:#fff;box-sizing:border-box;height:auto;display:block;}",
+      ".iq-page{width:8.5in;min-height:11in;padding:0.3in 0.5in 0.3in;position:relative;background:#fff;box-sizing:border-box;height:auto;display:block;}",
       ".iq-page:not(.iq-page-last){display:flex;flex-direction:column;}",
       ".iq-page + .iq-page{page-break-before:always;break-before:page;}",
       ".iq-accent{display:flex;height:4px;margin-bottom:14px;}",
@@ -1552,20 +1394,19 @@
       ".iq-dpt span{display:block;font-size:9px;font-weight:600;letter-spacing:1px;color:#5b6b72;}",
       ".iq-dpt b{font-size:12px;font-weight:600;}",
       ".iq-contfrom{font-size:11px;color:#5b6b72;text-align:right;margin-bottom:4px;}",
-      ".iq-addr{display:flex;gap:24px;margin-top:16px;}",
+      ".iq-addr{display:flex;gap:24px;margin-top:12px;}",
       ".iq-addr>div{flex:1;border:1px solid #d9e0de;border-top:4px solid #074a53;border-radius:0 0 8px 8px;padding:10px 14px;}",
       ".iq-lbl{font-size:10px;font-weight:600;letter-spacing:1.5px;color:#074a53;margin-bottom:5px;}",
       ".iq-addr p{font-size:12.5px;line-height:1.55;margin:0;}",
-      ".iq-meta{display:grid;grid-template-columns:repeat(4,1fr);margin-top:14px;border:1px solid #d9e0de;border-radius:8px;overflow:hidden;}",
+      ".iq-meta{display:grid;grid-template-columns:repeat(4,1fr);margin-top:10px;border:1px solid #d9e0de;border-radius:8px;overflow:hidden;}",
       ".iq-meta div{padding:8px 14px;font-size:12px;border-left:1px solid #d9e0de;}",
       ".iq-meta div:nth-child(4n+1){border-left:none;}",
       ".iq-meta div:nth-child(n+5){border-top:1px solid #d9e0de;}",
       ".iq-meta span{display:block;font-size:9px;font-weight:600;letter-spacing:1px;color:#5b6b72;}",
-      ".iq-meta1{display:flex;margin-top:14px;border:1px solid #d9e0de;border-radius:8px;padding:10px 14px;font-size:11.5px;}",
-      ".iq-meta1 div{flex:1;white-space:nowrap;}",
-      ".iq-meta1 div:first-child{flex:1.9;}",
+      ".iq-meta1{display:flex;justify-content:space-between;gap:14px;margin-top:14px;border:1px solid #d9e0de;border-radius:8px;padding:10px 14px;font-size:11.5px;}",
+      ".iq-meta1 div{flex:0 1 auto;white-space:nowrap;}",
       ".iq-meta1 b{font-weight:600;}",
-      ".iq-itemsbar{display:flex;justify-content:space-between;align-items:center;margin:14px 0 8px;}",
+      ".iq-itemsbar{display:flex;justify-content:space-between;align-items:center;margin:10px 0 6px;}",
       ".iq-itemsbar h3{font-size:14px;font-weight:600;margin:0;}",
       ".iq-items{width:100%;border-collapse:collapse;font-size:12px;flex:0 0 auto;height:auto!important;}",
       ".iq-items th{background:#074a53;color:#fff;font-size:10px;font-weight:600;letter-spacing:.8px;padding:8px 6px;text-align:left;}",
@@ -1574,10 +1415,10 @@
       ".iq-items .r{text-align:right;}",
       ".iq-items tr{page-break-inside:avoid;break-inside:avoid;}",
       ".iq-cont{text-align:center;font-size:12px;font-weight:600;color:#074a53;padding-top:10px;margin-top:auto;}",
-      ".iq-bottom{display:flex;gap:22px;margin-top:16px;page-break-inside:avoid;break-inside:avoid;}",
+      ".iq-bottom{display:flex;gap:22px;margin-top:12px;page-break-inside:avoid;break-inside:avoid;}",
       ".iq-left{flex:1.25;font-size:11.5px;}",
       ".iq-gst{font-size:12px;font-weight:600;color:#074a53;margin-bottom:8px;}",
-      ".iq-left p{margin:0 0 5px;line-height:1.5;}",
+      ".iq-left p{margin:0 0 3px;line-height:1.4;}",
       ".iq-pm{border-top:1px solid #d9e0de;margin-top:14px;padding-top:12px;}",
       ".iq-pm h3{font-size:12.5px;font-weight:700;color:#074a53;letter-spacing:1px;margin:0 0 8px;}",
       ".iq-pm h4{font-size:11.5px;font-weight:600;color:#074a53;margin:8px 0 4px;}",
@@ -1587,40 +1428,112 @@
       ".iq-taxbox h3{font-size:10.5px;font-weight:700;letter-spacing:1.5px;color:#074a53;margin:0 0 6px;}",
       ".iq-trow{display:flex;justify-content:space-between;font-size:12.5px;padding:4px 0;}",
       ".iq-due{background:#2ea05f;color:#fff;border-radius:8px;display:flex;justify-content:space-between;align-items:center;padding:10px 14px;margin-top:8px;font-size:14.5px;font-weight:700;}",
-      ".iq-foot{display:flex;justify-content:space-between;font-size:10.5px;color:#5b6b72;border-top:1px solid #d9e0de;padding-top:8px;margin-top:24px;}",
+      ".iq-foot{display:flex;justify-content:space-between;font-size:10.5px;color:#5b6b72;border-top:1px solid #d9e0de;padding-top:8px;margin-top:14px;}",
       // Slightly under 11in so sub-pixel rounding never spills a page onto an extra sheet
       // (also overrides the French template's own min-height).
       ".iq-invoice .iq-page{min-height:10.9in;}",
     ].join("");
   }
 
-  // Line-item rows wrap to different heights, so a fixed rows-per-page count can
-  // overflow a sheet (the overflow then prints as a near-blank page). Measure the
-  // rendered pages and push the last row of any overflowing page onto the next one.
-  function nextFittingChunks(doc, chunks) {
+  // Usable height of one letter sheet in CSS px. Print layout runs slightly
+  // taller than the on-screen measurement (in Chrome, content spilled onto a
+  // second sheet about 22px before 11in), so keep a 1/3in safety margin.
+  var PRINT_SAFETY_PX = 32;
+  function sheetHeightLimit(doc) {
     var probe = doc.createElement("div");
     probe.style.cssText =
       "position:absolute;visibility:hidden;width:1px;height:11in;";
     doc.body.appendChild(probe);
-    var limit = probe.getBoundingClientRect().height - 1;
+    var limit = probe.getBoundingClientRect().height - PRINT_SAFETY_PX;
     probe.parentNode.removeChild(probe);
+    return limit;
+  }
 
+  // Natural height of a page's content (padding + children + margins),
+  // ignoring the min-height and the auto margin that pins the
+  // "Continued on next page" line to the bottom.
+  function pageContentHeight(page) {
+    var win = page.ownerDocument.defaultView;
+    var cs = win.getComputedStyle(page);
+    var h = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    Array.prototype.forEach.call(page.children, function (el) {
+      if (el.tagName === "STYLE") return;
+      h += el.getBoundingClientRect().height;
+      if (el.classList.contains("iq-cont")) return;
+      var ecs = win.getComputedStyle(el);
+      h += (parseFloat(ecs.marginTop) || 0) + (parseFloat(ecs.marginBottom) || 0);
+    });
+    return h;
+  }
+
+  // Index of the first rendered .iq-page whose content is taller than one
+  // letter sheet (it would spill onto an extra sheet), or -1 if all fit.
+  function firstOverflowingPage(doc) {
+    var limit = sheetHeightLimit(doc);
     var pages = doc.querySelectorAll(".iq-page");
-    for (var i = 0; i < pages.length && i < chunks.length; i++) {
-      if (
-        pages[i].getBoundingClientRect().height <= limit ||
-        chunks[i].length <= 1
-      )
-        continue;
+    for (var i = 0; i < pages.length; i++) {
+      if (pageContentHeight(pages[i]) > limit) return i;
+    }
+    return -1;
+  }
+
+  function outerHeight(el) {
+    if (!el) return 0;
+    var cs = el.ownerDocument.defaultView.getComputedStyle(el);
+    return (
+      el.getBoundingClientRect().height +
+      (parseFloat(cs.marginTop) || 0) +
+      (parseFloat(cs.marginBottom) || 0)
+    );
+  }
+
+  /**
+   * Measured PDF pagination. Everything starts on one page; a page is split
+   * only when its rendered height exceeds a letter sheet. For an overflowing
+   * page, just enough trailing rows move to the next page to cover the
+   * overflow (when the last page splits, the totals block moves with them, so
+   * the space it frees is counted). Totals stay on the last page; the table
+   * header repeats on every page. Returns the final chunks via done(chunks).
+   */
+  function fitInvoicePdf(doc, invoice, done) {
+    var lines = Array.isArray(invoice.lines) ? invoice.lines : [];
+    var chunks = chunkLinesForPdf(lines);
+    var render = function () {
+      doc.body.innerHTML = buildInvoiceHtml(invoice, {
+        forPdf: true,
+        chunks: chunks,
+      });
+    };
+    var passes = 0;
+    render();
+    (function fit() {
+      var i = firstOverflowingPage(doc);
+      if (i < 0 || i >= chunks.length || chunks[i].length <= 1 || ++passes > 60)
+        return done(chunks);
+      var page = doc.querySelectorAll(".iq-page")[i];
+      var rows = page.querySelectorAll("table.iq-lines tbody tr");
+      var over = pageContentHeight(page) - sheetHeightLimit(doc);
+      if (i === chunks.length - 1) {
+        // Splitting the last page moves the totals block off it; a
+        // "Continued on next page" line (~30px) takes its place.
+        over -= outerHeight(page.querySelector(".iq-bottom")) - 30;
+      }
+      var move = 0;
+      var freed = 0;
+      while (move < rows.length - 1 && (move === 0 || freed < over)) {
+        freed += rows[rows.length - 1 - move].getBoundingClientRect().height;
+        move += 1;
+      }
       var next = chunks.map(function (c) {
         return c.slice();
       });
-      var moved = next[i].pop();
-      if (i + 1 < next.length) next[i + 1].unshift(moved);
-      else next.push([moved]);
-      return next;
-    }
-    return null;
+      var moved = next[i].splice(next[i].length - move, move);
+      if (i + 1 < next.length) next[i + 1] = moved.concat(next[i + 1]);
+      else next.push(moved);
+      chunks = next;
+      render();
+      whenImagesReady(doc, fit);
+    })();
   }
 
   function whenImagesReady(doc, callback) {
@@ -1643,12 +1556,9 @@
   function printCurrentInvoice() {
     if (!currentInvoice) return;
     var invoice = currentInvoice;
-    var chunks = chunkLinesForPdf(
-      Array.isArray(invoice.lines) ? invoice.lines : [],
-    );
 
-    // PDF uses paginated HTML (repeated header + footer on every page)
-    var pdfHtml = buildInvoiceHtml(invoice, { forPdf: true, chunks: chunks });
+    // Start on one page; fitInvoicePdf splits only if the page really overflows.
+    var pdfHtml = buildInvoiceHtml(invoice, { forPdf: true });
 
     printDocument(
       pdfHtml,
@@ -1656,17 +1566,9 @@
         ? t("Credit Note ", "Note de crédit ")
         : t("Invoice ", "Facture ")) + invoice.invoice_number,
       function (doc, done) {
-        var passes = 0;
-        (function fit() {
-          var next = nextFittingChunks(doc, chunks);
-          if (!next || ++passes > 100) return done();
-          chunks = next;
-          doc.body.innerHTML = buildInvoiceHtml(invoice, {
-            forPdf: true,
-            chunks: chunks,
-          });
-          whenImagesReady(doc, fit);
-        })();
+        fitInvoicePdf(doc, invoice, function () {
+          done();
+        });
       },
     );
   }
@@ -1754,8 +1656,15 @@
    * CR01 §4.5: unpaid invoices (positive), unapplied credit notes (negative),
    * per-currency summary. All amounts are printed exactly as supplied; the only
    * derived figures are the server-side section totals and balance.
+   *
+   * @param {object} statement
+   * @param {number[]} [caps] optional max rows per page (by page index); used by
+   *   the print fitter to shrink a page that is too tall for one sheet.
+   * @returns {{ html: string, consumed: number[] }} consumed = list items placed
+   *   on each page (excluding repeated "(continued)" headings).
    */
-  function buildStatementHtml(statement) {
+  function buildStatementHtml(statement, caps) {
+    caps = caps || [];
     const invoices = (statement.invoices || []).filter(function (inv) {
       return Number(inv.amount_due) > 0;
     });
@@ -1799,9 +1708,11 @@
     }
 
     const pages = [];
+    const consumedPerPage = [];
     let cursor = 0;
     while (cursor < items.length) {
-      const chunk = items.slice(cursor, cursor + STATEMENT_ROWS_PER_PAGE);
+      const cap = Math.max(1, caps[pages.length] || STATEMENT_ROWS_PER_PAGE);
+      const chunk = items.slice(cursor, cursor + cap);
       let consumed = chunk.length;
       // Never leave a section heading orphaned at the bottom of a page.
       if (chunk.length > 1 && chunk[chunk.length - 1].kind === "section") {
@@ -1813,6 +1724,7 @@
         chunk.unshift({ kind: "section", key: chunk[0].kind, cont: true });
       }
       pages.push(chunk);
+      consumedPerPage.push(consumed);
       cursor += consumed;
     }
 
@@ -1936,7 +1848,7 @@
       );
     }
 
-    return (
+    const html =
       "<style>" +
       STATEMENT_CSS +
       '</style><div class="iq-invoice">' +
@@ -1997,11 +1909,45 @@
             ) +
             "</span><span>Page " +
             (index + 1) +
+            t(" of ", " sur ") +
+            pages.length +
             "</span></div></section>"
           );
         })
         .join("") +
-      "</div>"
+      "</div>";
+
+    return { html: html, consumed: consumedPerPage };
+  }
+
+  /**
+   * Print the statement, first shrinking any page that is taller than one
+   * sheet (one row at a time) so nothing spills onto a near-blank extra page.
+   */
+  function printStatement(statementData) {
+    const caps = [];
+    let built = buildStatementHtml(statementData, caps);
+    printDocument(
+      built.html,
+      isFrench ? "Relevé de compte" : "Statement of account",
+      function (doc, done) {
+        let passes = 0;
+        (function fit() {
+          const i = firstOverflowingPage(doc);
+          if (
+            i < 0 ||
+            i >= built.consumed.length ||
+            built.consumed[i] <= 1 ||
+            ++passes > 200
+          )
+            return done();
+          // Page i is too tall: allow one fewer row on it and re-paginate.
+          caps[i] = built.consumed[i] - 1;
+          built = buildStatementHtml(statementData, caps);
+          doc.body.innerHTML = built.html;
+          whenImagesReady(doc, fit);
+        })();
+      },
     );
   }
 
@@ -2033,10 +1979,7 @@
             );
           return;
         }
-        printDocument(
-          buildStatementHtml(result.data),
-          isFrench ? "Relevé de compte" : "Statement of account",
-        );
+        printStatement(result.data);
         if (statementStatus)
           statementStatus.textContent = isFrench
             ? "Choisissez Enregistrer au format PDF dans la fenêtre d’impression pour télécharger votre relevé."
