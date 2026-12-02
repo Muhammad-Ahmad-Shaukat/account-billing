@@ -2885,7 +2885,7 @@ data-search="
           <input
             type="search"
             id="rdInvoiceSearch"
-            placeholder="{% if request.locale.iso_code contains 'fr' %}Rechercher une facture, une commande, un BC...{% else %}Search invoice #, order #, PO...{% endif %}"
+            placeholder="{% if request.locale.iso_code contains 'fr' %}Rechercher une facture, une commande, un BC, un client...{% else %}Search invoice #, order #, PO, customer...{% endif %}"
             autocomplete="off"
           >
         </div>
@@ -2908,6 +2908,7 @@ data-search="
                 <th>{% if request.locale.iso_code contains 'fr' %}Date de facture{% else %}Invoice Date{% endif %}</th>
                 <th>{% if request.locale.iso_code contains 'fr' %}Commande{% else %}Order{% endif %}</th>
                 <th>{% if request.locale.iso_code contains 'fr' %}Bon de commande{% else %}PO Number{% endif %}</th>
+                <th data-col="ship-to">{% if request.locale.iso_code contains 'fr' %}Expédier à{% else %}Ship To{% endif %}</th>
                 <th>{% if request.locale.iso_code contains 'fr' %}Total{% else %}Total{% endif %}</th>
                 <th>{% if request.locale.iso_code contains 'fr' %}Montant dû{% else %}Amount Due{% endif %}</th>
                 <th>{% if request.locale.iso_code contains 'fr' %}État du paiement{% else %}Payment Status{% endif %}</th>
@@ -2916,7 +2917,7 @@ data-search="
             </thead>
             <tbody id="rdInvoiceTableBody">
               <tr>
-                <td colspan="8">
+                <td colspan="9">
                   <div class="rd-invoice-loading">Loading invoices…</div>
                 </td>
               </tr>
